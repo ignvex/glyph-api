@@ -1,0 +1,48 @@
+name: Docker
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t app:test .
+      - name: Smoke test
+        run: docker run --rm -v "$PWD/smoke.py:/app/smoke.py:ro" -w /app app:test python smoke.py
+      - name: Check container startup and health
+        run: |
+          id=$(docker run -d --health-interval=2s --health-start-period=5s app:test)
+          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
+          for i in {1..30}; do
+            status=$(docker inspect -f '{{.State.Status}}:{{.State.Health.Status}}' "$id")
+            case "$status" in
+              running:healthy) exit 0 ;;
+              running:starting) sleep 2 ;;
+              *) break ;;
+            esac
+          done
+          docker inspect -f '{{json .State}}' "$id"
+          exit 1
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push to GHCR
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag app:test "$image:latest"
+          docker push "$image:latest"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            docker tag app:test "$image:$GITHUB_REF_NAME"
+            docker push "$image:$GITHUB_REF_NAME"
+          fi
