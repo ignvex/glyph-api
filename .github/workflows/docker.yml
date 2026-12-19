@@ -14,8 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
       - name: Build
-        run: docker build -t app:test .
+        run: |
+          docker build -t app:test \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
       - name: Smoke test
         run: docker run --rm -v "$PWD/smoke.py:/app/smoke.py:ro" -w /app app:test python smoke.py
       - name: Check container startup and health
@@ -33,16 +41,14 @@ jobs:
           docker inspect -f '{{json .State}}' "$id"
           exit 1
       - uses: docker/login-action@v3
+        if: github.ref_type == 'tag'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push to GHCR
+        if: github.ref_type == 'tag'
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker tag app:test "$image:latest"
-          docker push "$image:latest"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            docker tag app:test "$image:$GITHUB_REF_NAME"
-            docker push "$image:$GITHUB_REF_NAME"
-          fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          docker tag app:test "$image"
+          docker push "$image"

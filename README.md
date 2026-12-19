@@ -13,7 +13,7 @@
 ```yaml
 services:
   glyph-api:
-    image: ghcr.io/ignvex/glyph-api:latest
+    image: ghcr.io/ignvex/glyph-api:0.1.0
     container_name: glyph-api
     restart: unless-stopped
     ports:
@@ -44,7 +44,7 @@ docker compose pull
 docker compose up -d
 ```
 
-需要固定版本时，将 `latest` 替换为已发布的版本标签。
+升级前先修改 `image` 中的版本号。
 
 ### 环境变量
 
@@ -107,8 +107,8 @@ uv pip install -r pyproject.toml
 
 ## 镜像发布
 
-推送到 `main`、`master` 或推送 `v*` 标签后，GitHub Actions 构建 amd64 镜像，通过 OCR 测试及容器健康检查后推送 GHCR。
+`main` 和 `master` 只构建和测试。推送与 `pyproject.toml` 版本一致的 Git 标签后，CI 将通过测试的 amd64 镜像发布到 GHCR。
 
 使用内置 `GITHUB_TOKEN`，需要仓库允许写入 Packages。首次发布后可将镜像设为 Public，私有镜像拉取前需登录 GHCR。Fork 后镜像地址变为 `ghcr.io/<owner>/<repo>`，部署时相应替换。
 
-每次发布都会更新 `latest`，版本标签另发布同名镜像，例如 `v1.0.0`。补发旧标签也会覆盖 `latest`。
+Git 标签 `v0.1.0` 对应镜像 `ghcr.io/ignvex/glyph-api:0.1.0`，不更新 `latest`。
