@@ -13,7 +13,7 @@
 ```yaml
 services:
   glyph-api:
-    image: ghcr.io/ignvex/glyph-api:0.1.0
+    image: ghcr.io/ignvex/glyph-api:0.2.0
     container_name: glyph-api
     restart: unless-stopped
     ports:
