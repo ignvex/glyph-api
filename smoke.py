@@ -15,7 +15,16 @@ import openvino as ov
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from main import _configure_core, _decode, _pad_rec_width, _recognize, app
+from main import (
+    DetectorInput,
+    Result,
+    ResultCache,
+    _configure_core,
+    _decode,
+    _pad_rec_width,
+    _recognize,
+    app,
+)
 
 
 @dataclass
@@ -82,7 +91,7 @@ def _check_no_queue(png: bytes) -> None:
     files = {"file": ("hello.png", png)}
     with (
         patch.dict(os.environ, OCR_INSTANCES="1", OCR_QUEUE_SIZE="0"),
-        patch("main.RapidOCR", return_value=blocking_engine),
+        patch("main.RapidOCR", return_value=Mock(side_effect=blocking_engine)),
         TestClient(app) as client,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
@@ -190,10 +199,11 @@ def _check_preprocessing() -> None:
             first = Image.new("RGB", (40, 40), "red")
             second = Image.new("RGB", first.size, "blue")
             first.save(buf, fmt, save_all=True, append_images=[second], lossless=True)
-            assert tuple(_decode(buf.getvalue())[0, 0]) == (255, 0, 0)
+            assert tuple(_decode(buf.getvalue())[0][0, 0]) == (0, 0, 255)
 
     def png(size: tuple[int, int]) -> bytes:
         with BytesIO() as buf, Image.new("RGB", size) as image:
+            ImageDraw.Draw(image).line((0, 0, 0, size[1] - 1), fill="white")
             image.save(buf, "PNG")
             return buf.getvalue()
 
@@ -239,6 +249,116 @@ def _check_cpu_config() -> None:
     assert cache.args == ("CPU", {"CPU_RUNTIME_CACHE_CAPACITY": "20"})
 
 
+def _check_optimizations(png: bytes) -> None:
+    from rapidocr_openvino.ch_ppocr_det.utils import DetPreProcess
+
+    pixels = np.arange(64 * 256 * 3, dtype=np.uint8).reshape(64, 256, 3)
+    tensor = DetectorInput(1920)(pixels)
+    assert tensor.flags.c_contiguous
+    np.testing.assert_array_equal(tensor, DetPreProcess(960, "max")(pixels))
+    assert DetectorInput(320)(np.zeros((720, 1280, 3), np.uint8)).shape == (
+        1,
+        3,
+        192,
+        320,
+    )
+    with BytesIO() as stream:
+        Image.new("RGB", (100, 100), "white").save(stream, "PNG")
+        engine = Mock()
+        assert not _recognize(engine, stream.getvalue()).lines
+        engine.assert_not_called()
+    with BytesIO() as stream, patch.dict(os.environ, OCR_JPEG_REDUCE="true"):
+        Image.new("RGB", (3840, 1200), "white").save(stream, "JPEG")
+        reduced, w, h = _decode(stream.getvalue())
+        assert (w, h) == (3840, 1200) and reduced.shape == (600, 1920, 3)
+
+    fake = _FakeCore(available_devices=["CPU", "GPU"])
+    with (
+        patch.dict(
+            os.environ,
+            OCR_DEVICE="CPU",
+            OCR_DET_DEVICE="GPU",
+            OCR_CORE_TYPE="P",
+            OCR_CPU_PINNING="true",
+            OCR_STATIC_DET="true",
+            OCR_DET_SIDE="480",
+            OCR_WARMUP="true",
+            OCR_USE_CLS="false",
+            OCR_REC_BATCH="8",
+        ),
+        patch("main.ov.Core", return_value=fake),
+        TestClient(app) as client,
+    ):
+        assert fake.compiled_devices == ["GPU", "CPU", "CPU"]
+        assert any(
+            props.get("SCHEDULING_CORE_TYPE") == "PCORE_ONLY"
+            and props.get("ENABLE_CPU_PINNING") == "YES"
+            for _, props in fake.properties
+        )
+        result = client.post("/ocr", files={"file": ("test.png", png)}).json()
+        assert result["text"] == "HELLO"
+
+    fake = _FakeCore(available_devices=["CPU", "GPU"], fail_devices={"GPU"})
+    with (
+        patch.dict(
+            os.environ, OCR_DEVICE="CPU", OCR_DET_DEVICE="AUTO", OCR_CORE_TYPE="E"
+        ),
+        patch("main.ov.Core", return_value=fake),
+        TestClient(app),
+    ):
+        assert fake.compiled_devices == ["CPU"] * 3
+        assert any(
+            props.get("SCHEDULING_CORE_TYPE") == "ECORE_ONLY"
+            for _, props in fake.properties
+        )
+
+    cache = ResultCache(32, 1)
+    value = Result(text="", lines=[])
+    cache.put(b"a", value)
+    cache.put(b"b", value)
+    assert cache.get(b"a") is None and cache.get(b"b") == value
+    with patch("main.perf_counter", return_value=float("inf")):
+        assert cache.get(b"b") is None and cache.used == 0
+
+
+def _check_sharing(png: bytes) -> None:
+    started, release, joined = Event(), Event(), Event()
+
+    def block(_image):
+        started.set()
+        assert release.wait(10)
+        return None, None
+
+    engine = Mock(side_effect=block)
+    files = {"file": ("hello.png", png)}
+    with (
+        patch.dict(os.environ, OCR_RESULT_CACHE_MB="1", OCR_COALESCE="true"),
+        patch("main.RapidOCR", return_value=engine),
+        TestClient(app) as client,
+        ThreadPoolExecutor(max_workers=2) as workers,
+    ):
+        cache = app.state.pool.cache
+        original = cache.get
+
+        def checked(key):
+            if started.is_set():
+                joined.set()
+            return original(key)
+
+        with patch.object(cache, "get", side_effect=checked):
+            first = workers.submit(client.post, "/ocr", files=files)
+            try:
+                assert started.wait(5)
+                second = workers.submit(client.post, "/ocr", files=files)
+                assert joined.wait(5)
+            finally:
+                release.set()
+            assert first.result().status_code == second.result().status_code == 200
+        assert client.post("/ocr", files=files).status_code == 200
+        assert engine.call_count == 1 and not app.state.pool.flights
+        assert not app.state.pool.pending and not app.state.pool.admitted
+
+
 def check() -> None:
     """Run HTTP endpoint, backpressure, and CPU/GPU device selection smoke checks."""
     with TestClient(app) as client:
@@ -272,6 +392,8 @@ def check() -> None:
     _check_cpu_config()
     _check_invalid_instances()
     _check_no_queue(png_bytes)
+    _check_optimizations(png_bytes)
+    _check_sharing(png_bytes)
     _check_width_bucketing()
     _check_auto_gpu_and_cache(png_bytes)
     _check_auto_gpu_fallback()
