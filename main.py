@@ -7,7 +7,8 @@ import os
 import re
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
@@ -36,6 +37,9 @@ log.addHandler(logging.StreamHandler())
 log.propagate = False
 log.handlers[0].setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
 
+Image.MAX_IMAGE_PIXELS = 16_000_000
+_TILE = 1600
+_OVERLAP = 120
 _REC_WIDTH_STEP = 64
 _SINGLE_DEVICE = re.compile(r"^[A-Z]+(?:\.[0-9]+)?$")
 _SESSION_TARGET: ContextVar[tuple[ov.Core, str] | None] = ContextVar(
@@ -129,7 +133,22 @@ def _configure_core(
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         core.set_property({"CACHE_DIR": cache_dir})
     if _device_present("CPU", available):
-        core.set_property("CPU", {"INFERENCE_NUM_THREADS": str(threads)})
+        props = {
+            "INFERENCE_NUM_THREADS": str(threads),
+            "NUM_STREAMS": str(_integer("OCR_NUM_STREAMS", 1)),
+            "PERFORMANCE_HINT": "LATENCY",
+        }
+        core.set_property("CPU", props)
+        log.info("event=cpu_config properties=%s", props)
+        try:
+            core.set_property("CPU", {"CPU_RUNTIME_CACHE_CAPACITY": "20"})
+        except RuntimeError as exc:
+            log.warning(
+                "event=cpu_cache_fallback CPU_RUNTIME_CACHE_CAPACITY unsupported error=%s",
+                exc,
+            )
+        else:
+            log.info("event=cpu_cache_configured CPU_RUNTIME_CACHE_CAPACITY=20")
     if "GPU" in device and _device_present("GPU", available):
         # Force FP32 on Intel GPU to avoid PP-OCRv4 recognition FP16 overflow.
         core.set_property("GPU", {"INFERENCE_PRECISION_HINT": "f32"})
@@ -169,11 +188,8 @@ def _create_session(config: Mapping[str, Any]) -> Callable[[np.ndarray], np.ndar
     target = _SESSION_TARGET.get()
     if target is None:
         core = ov.Core()
-        cpus = os.cpu_count() or 1
-        threads = int(config.get("inference_num_threads", -1))
-        if 1 <= threads <= cpus:
-            core.set_property("CPU", {"INFERENCE_NUM_THREADS": str(threads)})
         device = "CPU"
+        _configure_core(core, ["CPU"], device, _integer("OCR_NUM_THREADS", 4), "")
     else:
         core, device = target
 
@@ -202,24 +218,16 @@ for _module in (infer_engine, ocr_utils, text_detect, text_cls, text_recognize):
 def _load_engine(core: ov.Core, device: str, threads: int) -> RapidOCR:
     token = _SESSION_TARGET.set((core, device))
     try:
-        return RapidOCR(inference_num_threads=threads)
+        return RapidOCR(inference_num_threads=threads, det_limit_type="max")
     finally:
         _SESSION_TARGET.reset(token)
-
-
-async def _build_engines(
-    core: ov.Core, device: str, instances: int, threads: int
-) -> list[RapidOCR]:
-    engines: list[RapidOCR] = []
-    for _ in range(instances):
-        engines.append(await asyncio.to_thread(_load_engine, core, device, threads))
-    return engines
 
 
 @dataclass
 class Pool:
     """Bounded async pool of RapidOCR engines with request queue backpressure."""
 
+    executor: ThreadPoolExecutor
     available: asyncio.Queue[RapidOCR]
     capacity: int
     timeout: float
@@ -261,10 +269,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         raise ValueError("LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR")
     log.setLevel(level)
     instances = _integer("OCR_INSTANCES", 1)
-    cpus = os.cpu_count() or 1
-    threads = _integer("OCR_NUM_THREADS", min(2, cpus))
-    if threads > cpus:
-        raise ValueError(f"OCR_NUM_THREADS cannot exceed {cpus} CPUs")
+    if instances != 1:
+        raise ValueError("OCR_INSTANCES must be 1")
+    threads = _integer("OCR_NUM_THREADS", 4)
     size = _integer("OCR_QUEUE_SIZE", 8, minimum=0)
     try:
         timeout = float(os.getenv("OCR_QUEUE_TIMEOUT", "15"))
@@ -288,36 +295,43 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         instances,
         threads,
     )
-    try:
-        engines = await _build_engines(core, device, instances, threads)
-    except (RuntimeError, OpenVIONError) as exc:
-        if (
-            requested != "AUTO"
-            or device == "CPU"
-            or not _device_present("CPU", available)
-        ):
-            raise
-        log.warning("event=gpu_fallback failed_device=%s error=%s", device, exc)
-        device = "CPU"
-        engines = await _build_engines(core, device, instances, threads)
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr") as executor:
+        try:
+            engine = await loop.run_in_executor(
+                executor, _load_engine, core, device, threads
+            )
+        except (RuntimeError, OpenVIONError) as exc:
+            if (
+                requested != "AUTO"
+                or device == "CPU"
+                or not _device_present("CPU", available)
+            ):
+                raise
+            log.warning("event=gpu_fallback failed_device=%s error=%s", device, exc)
+            device = "CPU"
+            engine = await loop.run_in_executor(
+                executor, _load_engine, core, device, threads
+            )
 
-    pool = Pool(asyncio.Queue(instances), instances + size, timeout)
-    for engine in engines:
+        pool = Pool(executor, asyncio.Queue(instances), instances + size, timeout)
         pool.available.put_nowait(engine)
-    app.state.pool = pool
-    app.state.device = device
-    log.info(
-        "event=ready device=%s device_name=%r instances=%d threads=%d queue_size=%d timeout_s=%g",
-        device,
-        _device_label(core, device),
-        instances,
-        threads,
-        size,
-        timeout,
-    )
-    yield
-    del app.state.pool
-    del app.state.device
+        app.state.pool = pool
+        app.state.device = device
+        log.info(
+            "event=ready device=%s device_name=%r instances=%d threads=%d queue_size=%d timeout_s=%g",
+            device,
+            _device_label(core, device),
+            instances,
+            threads,
+            size,
+            timeout,
+        )
+        try:
+            yield
+        finally:
+            del app.state.pool
+            del app.state.device
 
 
 app = FastAPI(title="Glyph API", lifespan=lifespan)
@@ -329,31 +343,97 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def _render_bgr(image: Image.Image) -> np.ndarray:
-    if image.width * image.height > 16_000_000 or max(image.size) > 8192:
-        raise HTTPException(413, "Image dimensions too large")
-    if max(image.size) > 50 * min(image.size):
-        raise HTTPException(400, "Unsupported aspect ratio")
-    # Composite onto white before converting to BGR for RapidOCR.
-    rgb = Image.new("RGB", image.size, "white")
-    rgba = image.convert("RGBA")
-    rgb.paste(rgba, mask=rgba.getchannel("A"))
-    return np.asarray(rgb)[:, :, ::-1].copy()
-
-
 def _decode(data: bytes) -> np.ndarray:
     try:
-        with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
-            return _render_bgr(image)
+        with (
+            BytesIO(data) as stream,
+            closing(
+                Image.open(stream, formats=("JPEG", "PNG", "WEBP", "GIF"))
+            ) as image,
+        ):
+            image.seek(0)
+            if image.width * image.height > Image.MAX_IMAGE_PIXELS:
+                raise HTTPException(413, "Image dimensions too large")
+            if max(image.size) > 50 * min(image.size):
+                raise HTTPException(400, "Unsupported aspect ratio")
+            if "A" in image.getbands() or "transparency" in image.info:
+                with (
+                    image.convert("RGBA") as rgba,
+                    Image.new("RGB", image.size, "white") as rgb,
+                ):
+                    rgb.paste(rgba, mask=rgba)
+                    return np.asarray(rgb)
+            with image.convert("RGB") as rgb:
+                return np.asarray(rgb)
     except Image.DecompressionBombError as exc:
         raise HTTPException(413, "Image dimensions too large") from exc
-    except (OSError, ValueError, SyntaxError) as exc:
-        raise HTTPException(400, "Invalid JPEG, PNG or WebP image") from exc
+    except (OSError, ValueError, SyntaxError, EOFError) as exc:
+        raise HTTPException(400, "Invalid JPEG, PNG, GIF or WebP image") from exc
+
+
+def _recognize_tile(engine: RapidOCR, rgb: np.ndarray, x: int, y: int) -> list[Line]:
+    h, w = rgb.shape[:2]
+    if max(h, w) > 1920:
+        scale = 1920 / max(h, w)
+        rgb = cv2.resize(
+            rgb, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA
+        )
+    sy, sx = h / rgb.shape[0], w / rgb.shape[1]
+    rows, _ = engine(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    return [
+        Line(box=[(x + u * sx, y + v * sy) for u, v in box], text=text, score=score)
+        for box, text, score in rows or []
+    ]
+
+
+def _bounds(line: Line) -> tuple[float, float, float, float]:
+    xs, ys = zip(*line.box)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _merge_overlap(lines: list[Line], tile: list[Line], axis: int, start: int) -> None:
+    # Compare only across adjacent tiles. Prefer complete lines over clipped fragments.
+    candidates = {
+        i: bounds
+        for i, line in enumerate(lines)
+        if (bounds := _bounds(line))[axis + 2] > start
+    }
+    for line in tile:
+        left, top, right, bottom = bounds = _bounds(line)
+        area = (right - left) * (bottom - top)
+        if bounds[axis] < start + _OVERLAP:
+            for i, (l2, t2, r2, b2) in candidates.items():
+                intersection = max(0, min(right, r2) - max(left, l2)) * max(
+                    0, min(bottom, b2) - max(top, t2)
+                )
+                other = (r2 - l2) * (b2 - t2)
+                if intersection > 0.6 * min(area, other):
+                    if (area, line.score) > (other, lines[i].score):
+                        lines[i] = line
+                    break
+            else:
+                lines.append(line)
+        else:
+            lines.append(line)
 
 
 def _recognize(engine: RapidOCR, data: bytes) -> Result:
-    rows, _ = engine(_decode(data))
-    lines = [Line(box=box, text=text, score=score) for box, text, score in rows or []]
+    rgb = _decode(data)
+    h, w = rgb.shape[:2]
+    length = max(h, w)
+    if length > 2048 and length > 3.5 * min(h, w):
+        lines: list[Line] = []
+        for start in range(0, length, _TILE - _OVERLAP):
+            if h > w:
+                tile = _recognize_tile(engine, rgb[start : start + _TILE], 0, start)
+            else:
+                tile = _recognize_tile(engine, rgb[:, start : start + _TILE], start, 0)
+            _merge_overlap(lines, tile, int(h > w), start)
+            if start + _TILE >= length:
+                break
+        lines.sort(key=lambda line: (_bounds(line)[1], _bounds(line)[0]))
+    else:
+        lines = _recognize_tile(engine, rgb, 0, 0)
     return Result(text="\n".join(line.text for line in lines), lines=lines)
 
 
@@ -398,9 +478,9 @@ async def access_log(
 
 @app.post("/ocr")
 async def ocr(request: Request, file: UploadFile) -> Result:
-    """Recognize text from a multipart `file` upload in JPEG, PNG or WebP format.
+    """Recognize text from a multipart `file` upload in JPEG, PNG, GIF or WebP format.
 
-    Accepts files up to 10 MiB, 16 megapixels, 8192 px per side, and a 50:1 maximum
+    Accepts files up to 10 MiB, 16 megapixels, and a 50:1 maximum
     aspect ratio. Returns recognized lines in top-to-bottom, left-to-right order with
     original-image pixel coordinates, or empty `text` and `lines` when no text is found.
     Raises HTTP 400 for invalid images or extreme aspect ratios, 413 when size limits
@@ -425,7 +505,7 @@ async def ocr(request: Request, file: UploadFile) -> Result:
     try:
         data = await file.read()
         future = asyncio.get_running_loop().run_in_executor(
-            None, _recognize, engine, data
+            pool.executor, _recognize, engine, data
         )
         # Cancellation cannot stop native inference; release the engine when it finishes.
         future.add_done_callback(lambda _: pool.release(engine))

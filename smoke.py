@@ -8,14 +8,14 @@ from io import BytesIO
 from threading import Event
 from typing import Any
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import openvino as ov
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from main import _pad_rec_width, app
+from main import _configure_core, _decode, _pad_rec_width, _recognize, app
 
 
 @dataclass
@@ -184,6 +184,61 @@ def _check_explicit_device_controls() -> None:
         raise AssertionError("Invalid OCR_DEVICE syntax should fail validation")
 
 
+def _check_preprocessing() -> None:
+    for fmt in ("GIF", "WEBP", "PNG"):
+        with BytesIO() as buf:
+            first = Image.new("RGB", (40, 40), "red")
+            second = Image.new("RGB", first.size, "blue")
+            first.save(buf, fmt, save_all=True, append_images=[second], lossless=True)
+            assert tuple(_decode(buf.getvalue())[0, 0]) == (255, 0, 0)
+
+    def png(size: tuple[int, int]) -> bytes:
+        with BytesIO() as buf, Image.new("RGB", size) as image:
+            image.save(buf, "PNG")
+            return buf.getvalue()
+
+    def row(y: int, text: str, score: float) -> list[Any]:
+        return [[[10, y], [80, y], [80, y + 30], [10, y + 30]], text, score]
+
+    engine = Mock(return_value=([row(10, "scaled", 1)], None))
+    result = _recognize(engine, png((3840, 2160)))
+    assert engine.call_args.args[0].shape == (1080, 1920, 3)
+    assert result.lines[0].box[0] == (20, 20)
+
+    engine = Mock(
+        side_effect=[
+            ([row(1510, "duplicate", 0.7)], None),
+            ([row(30, "better", 0.9), row(230, "better", 1)], None),
+            *[(None, None)] * 5,
+        ]
+    )
+    result = _recognize(engine, png((720, 10000)))
+    assert engine.call_count == 7
+    assert all(call.args[0].shape[0] <= 1600 for call in engine.call_args_list)
+    assert result.text == "better\nbetter"
+    assert result.lines[1].box[0] == (10, 1710)
+
+
+def _check_cpu_config() -> None:
+    core = Mock()
+    core.set_property.side_effect = [None, RuntimeError("unsupported")]
+    with (
+        patch.dict(os.environ, OCR_NUM_STREAMS="1"),
+        TestCase().assertLogs("glyph", "WARNING"),
+    ):
+        _configure_core(core, ["CPU"], "CPU", 4, "")
+    settings, cache = core.set_property.call_args_list
+    assert settings.args == (
+        "CPU",
+        {
+            "INFERENCE_NUM_THREADS": "4",
+            "NUM_STREAMS": "1",
+            "PERFORMANCE_HINT": "LATENCY",
+        },
+    )
+    assert cache.args == ("CPU", {"CPU_RUNTIME_CACHE_CAPACITY": "20"})
+
+
 def check() -> None:
     """Run HTTP endpoint, backpressure, and CPU/GPU device selection smoke checks."""
     with TestClient(app) as client:
@@ -213,6 +268,8 @@ def check() -> None:
         assert response.headers.get("X-Request-ID")
 
     png_bytes = png.getvalue()
+    _check_preprocessing()
+    _check_cpu_config()
     _check_invalid_instances()
     _check_no_queue(png_bytes)
     _check_width_bucketing()
