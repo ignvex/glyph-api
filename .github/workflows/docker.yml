@@ -2,8 +2,8 @@ name: Docker
 
 on:
   push:
-    branches: [main, master]
-    tags: ['v*']
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -11,14 +11,30 @@ permissions:
 
 jobs:
   publish:
+    if: github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch
+    concurrency: ghcr-publish
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check release version
-        if: github.ref_type == 'tag'
+      - name: Resolve release version
+        id: release
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable project version"; exit 1; }
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Generate GHCR tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ steps.release.outputs.version }}
+            type=raw,value=latest
       - name: Build
         run: |
           docker build -t app:test \
@@ -41,14 +57,15 @@ jobs:
           docker inspect -f '{{json .State}}' "$id"
           exit 1
       - uses: docker/login-action@v3
-        if: github.ref_type == 'tag'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push to GHCR
-        if: github.ref_type == 'tag'
+      - name: Push tested image to GHCR
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
-          docker tag app:test "$image"
-          docker push "$image"
+          while IFS= read -r image; do
+            docker tag app:test "$image"
+            docker push "$image"
+          done <<< "$TAGS"

@@ -2,10 +2,12 @@ FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONFAULTHANDLER=1 XDG_CACHE_HOME=/tmp
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        intel-opencl-icd libjemalloc2 libgl1 libglib2.0-0 libgomp1 ocl-icd-libopencl1 \
-    && lib="$(dpkg-query -L libjemalloc2 | grep '/libjemalloc.so.2$')" \
-    && test -r "$lib" \
+RUN set -eu; \
+    set -- libjemalloc2 libgl1 libglib2.0-0 libgomp1 ocl-icd-libopencl1; \
+    if [ "$(dpkg --print-architecture)" = amd64 ]; then set -- "$@" intel-opencl-icd; fi; \
+    apt-get update && apt-get install -y --no-install-recommends "$@" \
+    && lib="$(dpkg-query -L libjemalloc2 | grep '/libjemalloc[.]so[.]2$')" \
+    && test -f "$lib" \
     && ln -s "$lib" /usr/local/lib/libjemalloc.so.2 \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml ./

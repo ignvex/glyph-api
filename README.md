@@ -13,7 +13,7 @@
 ```yaml
 services:
   glyph-api:
-    image: ghcr.io/ignvex/glyph-api:0.2.0
+    image: ghcr.io/ignvex/glyph-api:0.2.1
     container_name: glyph-api
     restart: unless-stopped
     ports:
@@ -150,8 +150,6 @@ uv pip install -r pyproject.toml
 
 ## 镜像发布
 
-`main` 和 `master` 只构建和测试。推送与 `pyproject.toml` 版本一致的 Git 标签后，CI 将通过测试的 amd64 镜像发布到 GHCR。
+推送默认分支或正式 Git 标签（如 `v0.2.1`）时，CI 构建 amd64 镜像，冒烟测试和健康检查通过后将同一镜像发布为 `ghcr.io/ignvex/glyph-api:0.2.1` 和 `ghcr.io/ignvex/glyph-api:latest`。版本号来自 `pyproject.toml`，Git 标签必须与其一致。默认分支在版本号未变时会覆盖同名版本镜像。需要固定构建时请使用镜像摘要。
 
 使用内置 `GITHUB_TOKEN`，需要仓库允许写入 Packages。首次发布后可将镜像设为 Public，私有镜像拉取前需登录 GHCR。Fork 后镜像地址变为 `ghcr.io/<owner>/<repo>`，部署时相应替换。
-
-Git 标签 `v0.1.0` 对应镜像 `ghcr.io/ignvex/glyph-api:0.1.0`，不更新 `latest`。
